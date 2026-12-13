@@ -52,6 +52,16 @@ const morningFor = d => {
   const type = state.morningByDay?.[d];
   return MORNING_TYPES.has(type) ? type : '';
 };
+function nextMorning(current, choice) {
+  if (choice === 'neither') return 'neither';
+  const gym = current === 'gym' || current === 'study-gym';
+  const study = current === 'study' || current === 'study-gym';
+  const options = [choice === 'gym' ? !gym : gym, choice === 'study' ? !study : study];
+  if (options[0] && options[1]) return 'study-gym';
+  if (options[0]) return 'gym';
+  if (options[1]) return 'study';
+  return 'neither';
+}
 const matchesMorning = (item, type) => !item.mornings?.length || item.mornings.includes(type);
 const empty = () => ({ v: 2, versions: [{ id: 'v1', from: FIRST_DAY, name: '', blocks: [], items: [], pos: {} }], checks: {}, morningByDay: {}, housePos: {}, placement: { ritual: {}, cuidado: {}, ninho: {} } });
 function validVersion(v) {
@@ -352,9 +362,14 @@ function viewToday() {
   let h = '<div class="hero"><div class="daynav"><button data-a="prev" aria-label="Dia anterior">‹</button><div><b>' + esc(longDate(day)) + '</b><small>' + (day === today() ? 'Hoje' : '<button class="today" data-a="today">Voltar para hoje</button>') + '</small></div><button data-a="next" aria-label="Próximo dia">›</button></div>' +
     '<div class="big">' + done + ' de ' + total + '</div>' + bar2(done, skipped, total) + '<div class="stats"><span>✓ <b>' + done + '</b> feitos</span><span>✗ <b>' + skipped + '</b> não feitos</span><span><b>' + (total - done - skipped) + '</b> sem registro</span></div>' + (warn ? '<p class="warn">Não consegui ler: ' + warn + '</p>' : '') + '</div>';
   const morning = morningFor(day);
-  h += '<section class="card"><label>Tipo de manhã<select id="morning-type"><option value="">Escolher para este dia</option>' +
-    [...MORNING_TYPES].map(([type, label]) => '<option value="' + type + '"' + (type === morning ? ' selected' : '') + '>' + label + '</option>').join('') +
-    '</select></label></section>';
+  const choices = [
+    ['gym', 'Academia', morning === 'gym' || morning === 'study-gym'],
+    ['study', 'Estudo', morning === 'study' || morning === 'study-gym'],
+    ['neither', 'Nada', morning === 'neither'],
+  ];
+  h += '<section class="card"><h3 id="morning-title">O que tem nesta manhã?</h3><div class="row chips" role="group" aria-labelledby="morning-title">' +
+    choices.map(([id, label, active]) => '<button type="button" data-a="morning" data-id="' + id + '" aria-pressed="' + active + '"' + (active ? ' class="on"' : '') + '>' + label + '</button>').join('') +
+    '</div></section>';
   if (!blocks.length) h += '<p class="empty">Nada planejado para este dia.</p>'; else h += '<small class="hint">Segure os seis pontinhos e arraste para mudar a ordem ou levar para outro bloco.</small>';
   for (const x of blocks) {
     const isOpen = open[day + x.b.id] ?? (x.b.id === cur || (cur === null && x.done < x.total));
@@ -738,7 +753,15 @@ document.addEventListener('click', e => {
   }
   const b = e.target.closest('[data-a]'); if (!b) return;
   const a = b.dataset.a, id = b.dataset.id;
-  if (a === 'prev') { day = addDays(day, -1); render(); }
+  if (a === 'morning') {
+    const selectedDay = day, type = nextMorning(morningFor(selectedDay), id);
+    change(st => {
+      st.morningByDay = st.morningByDay || {};
+      st.morningByDay[selectedDay] = type;
+    });
+    document.querySelector('[data-a="morning"][data-id="' + id + '"]')?.focus({ preventScroll: true });
+  }
+  else if (a === 'prev') { day = addDays(day, -1); render(); }
   else if (a === 'next') { day = addDays(day, 1); render(); }
   else if (a === 'today') { day = today(); render(); }
   else if (a === 'who') { houseWho = id; render(); }
@@ -786,15 +809,7 @@ document.addEventListener('click', e => { if (e.target.closest('.handle')) e.pre
 document.addEventListener('toggle', e => { const d = e.target; if (d.matches?.('details.block')) open[day + d.dataset.block] = d.open; }, true);
 document.addEventListener('change', async e => {
   const el = e.target;
-  if (el.id === 'morning-type') {
-    const selectedDay = day, type = el.value;
-    change(st => {
-      st.morningByDay = st.morningByDay || {};
-      if (MORNING_TYPES.has(type)) st.morningByDay[selectedDay] = type;
-      else delete st.morningByDay[selectedDay];
-    });
-  }
-  else if (el.dataset.place) { const s = el.dataset.place, k = el.dataset.key, v = el.value; change(st => { if (v) st.placement[s][k] = v; else delete st.placement[s][k]; }); }
+  if (el.dataset.place) { const s = el.dataset.place, k = el.dataset.key, v = el.value; change(st => { if (v) st.placement[s][k] = v; else delete st.placement[s][k]; }); }
   else if (el.id === 'csvfile' && el.files[0]) { try { $('csvmsg').textContent = await importCsv(el.files[0], $('csvblock').value); } catch (err) { $('csvmsg').textContent = err.message; } }
   else if (el.id === 'importfile' && el.files[0]) {
     try { const j = JSON.parse(await el.files[0].text()); const d = j && j.app === 'compasso' ? j.data : j; if (!valid(d)) throw new Error('Arquivo incompatível com o Sequência. Nada foi alterado.'); if (!confirm('Substituir toda a rotina pelo backup?')) return; const fresh = normalize(clone(d)); change(s => { Object.keys(s).forEach(k => delete s[k]); Object.assign(s, clone(fresh)); }); alert('Backup importado.'); }
