@@ -48,6 +48,12 @@ const MORNING_TYPES = new Map([
   ['study', 'Só estudo'],
   ['neither', 'Sem estudo e sem academia'],
 ]);
+const WAKE_WINDOWS = new Map([
+  ['study-gym', '3h40 - 3h50'],
+  ['gym', '4h40 - 4h50'],
+  ['study', '4h40 - 4h50'],
+  ['neither', '6h00 - 6h10'],
+]);
 const morningFor = d => {
   const type = state.morningByDay?.[d];
   return MORNING_TYPES.has(type) ? type : '';
@@ -259,7 +265,11 @@ function plan(d) {
   const byKey = new Map(sources.map(e => [linkKey(e), e]));
   const linked = new Set(V.items.flatMap(i => i.links.map(linkKey)));
   const checks = state.checks[d] || {};
-  const blocks = blocksSorted(V).map(b => ({ b, rows: [], extras: [] }));
+  const blocks = blocksSorted(V).map(b => ({
+    b: b.id === 'acordar' && WAKE_WINDOWS.has(morning) ? { ...b, window: WAKE_WINDOWS.get(morning) } : b,
+    rows: [],
+    extras: [],
+  }));
   const find = id => blocks.find(x => x.b.id === id) || blocks[blocks.length - 1];
   const byId = new Map(V.items.map(i => [i.id, i]));
   const due = V.items.filter(i => {
