@@ -42,7 +42,18 @@ const daysLabel = d => { const s = [...d].sort().join(','); if (s === '0,1,2,3,4
 let user = null, state = null, revision = null, day = today(), tab = 'Hoje', blocked = false;
 // A rotina é guardada em versões: cada versão vale a partir de uma data, e os dias anteriores continuam com a rotina da época.
 const FIRST_DAY = '2026-12-01';
-const empty = () => ({ v: 2, versions: [{ id: 'v1', from: FIRST_DAY, name: '', blocks: [], items: [], pos: {} }], checks: {}, housePos: {}, placement: { ritual: {}, cuidado: {}, ninho: {} } });
+const MORNING_TYPES = new Map([
+  ['study-gym', 'Estudo e academia'],
+  ['gym', 'Só academia'],
+  ['study', 'Só estudo'],
+  ['neither', 'Sem estudo e sem academia'],
+]);
+const morningFor = d => {
+  const type = state.morningByDay?.[d];
+  return MORNING_TYPES.has(type) ? type : '';
+};
+const matchesMorning = (item, type) => !item.mornings?.length || item.mornings.includes(type);
+const empty = () => ({ v: 2, versions: [{ id: 'v1', from: FIRST_DAY, name: '', blocks: [], items: [], pos: {} }], checks: {}, morningByDay: {}, housePos: {}, placement: { ritual: {}, cuidado: {}, ninho: {} } });
 function validVersion(v) {
   return v && typeof v.id === 'string' && DATE.test(v.from) && Array.isArray(v.blocks) && Array.isArray(v.items) &&
     v.blocks.every(b => b && typeof b.id === 'string' && typeof b.name === 'string') &&
@@ -56,11 +67,12 @@ function valid(d) {
 function normalize(d) {
   if (!Array.isArray(d.versions)) { d.versions = [{ id: 'v1', from: FIRST_DAY, name: '', blocks: d.blocks, items: d.items, pos: d.pos || {} }]; delete d.blocks; delete d.items; delete d.pos; d.v = 2; }
   d.versions.sort((a, b) => a.from.localeCompare(b.from));
+  d.morningByDay = Object.fromEntries(Object.entries(d.morningByDay || {}).filter(([day, type]) => DATE.test(day) && MORNING_TYPES.has(type)));
   d.housePos = d.housePos && typeof d.housePos === 'object' ? d.housePos : {};
   d.placement = d.placement || {}; for (const k of ['ritual', 'cuidado', 'ninho']) d.placement[k] = d.placement[k] || {};
   for (const v of d.versions) {
     v.name = v.name || ''; v.pos = v.pos && typeof v.pos === 'object' ? v.pos : {};
-    for (const i of v.items) { i.links = Array.isArray(i.links) ? i.links : []; i.note = i.note || ''; i.parent = i.parent || null; i.order = Number(i.order) || 0; }
+    for (const i of v.items) { i.mornings = Array.isArray(i.mornings) ? [...new Set(i.mornings.filter(type => MORNING_TYPES.has(type)))] : []; i.links = Array.isArray(i.links) ? i.links : []; i.note = i.note || ''; i.parent = i.parent || null; i.order = Number(i.order) || 0; }
     v.blocks.forEach((b, n) => { b.window = b.window || ''; b.order = Number.isFinite(b.order) ? b.order : n; });
   }
   return d;
@@ -232,15 +244,19 @@ function catalogEntry(l) {
 const blocksSorted = (v = ed()) => [...v.blocks].sort((a, b) => a.order - b.order);
 const linkKey = l => l.s + ':' + l.id;
 function plan(d) {
-  const w = wd(d), V = ver(d);
+  const w = wd(d), V = ver(d), morning = morningFor(d);
   const sources = [...R.entries(d), ...C.entries(d), ...N.entries(d)];
   const byKey = new Map(sources.map(e => [linkKey(e), e]));
   const linked = new Set(V.items.flatMap(i => i.links.map(linkKey)));
   const checks = state.checks[d] || {};
   const blocks = blocksSorted(V).map(b => ({ b, rows: [], extras: [] }));
   const find = id => blocks.find(x => x.b.id === id) || blocks[blocks.length - 1];
-  const due = V.items.filter(i => i.days.includes(w)).sort((a, b) => a.order - b.order);
-  for (const i of due) {
+  const byId = new Map(V.items.map(i => [i.id, i]));
+  const due = V.items.filter(i => {
+    const parent = byId.get(i.parent);
+    return i.days.includes(w) && matchesMorning(i, morning) && (!parent || matchesMorning(parent, morning));
+  }).sort((a, b) => a.order - b.order);
+  for (const i of [...due.filter(i => !i.parent), ...due.filter(i => i.parent)]) {
     const ent = i.links.map(l => byKey.get(linkKey(l))).filter(Boolean);
     const done = checks[i.id] === true || (ent.length > 0 && ent.every(e => e.done));
     const skip = !done && checks[i.id] && typeof checks[i.id] === 'object' ? checks[i.id] : null;
@@ -335,6 +351,10 @@ function viewToday() {
   const warn = ['ritual', 'cuidado', 'ninho'].filter(s => !src[s].ok).map(s => SRC[s] + ': ' + esc(src[s].err || 'não carregou')).join(' · ');
   let h = '<div class="hero"><div class="daynav"><button data-a="prev" aria-label="Dia anterior">‹</button><div><b>' + esc(longDate(day)) + '</b><small>' + (day === today() ? 'Hoje' : '<button class="today" data-a="today">Voltar para hoje</button>') + '</small></div><button data-a="next" aria-label="Próximo dia">›</button></div>' +
     '<div class="big">' + done + ' de ' + total + '</div>' + bar2(done, skipped, total) + '<div class="stats"><span>✓ <b>' + done + '</b> feitos</span><span>✗ <b>' + skipped + '</b> não feitos</span><span><b>' + (total - done - skipped) + '</b> sem registro</span></div>' + (warn ? '<p class="warn">Não consegui ler: ' + warn + '</p>' : '') + '</div>';
+  const morning = morningFor(day);
+  h += '<section class="card"><label>Tipo de manhã<select id="morning-type"><option value="">Escolher para este dia</option>' +
+    [...MORNING_TYPES].map(([type, label]) => '<option value="' + type + '"' + (type === morning ? ' selected' : '') + '>' + label + '</option>').join('') +
+    '</select></label></section>';
   if (!blocks.length) h += '<p class="empty">Nada planejado para este dia.</p>'; else h += '<small class="hint">Segure os seis pontinhos e arraste para mudar a ordem ou levar para outro bloco.</small>';
   for (const x of blocks) {
     const isOpen = open[day + x.b.id] ?? (x.b.id === cur || (cur === null && x.done < x.total));
@@ -377,12 +397,12 @@ function viewRoutine() {
     vs.map(v => '<button class="vline' + (v === E ? ' on' : '') + '" data-a="pickversion" data-id="' + esc(v.id) + '"><span>' + esc(vname(v)) + '<small>' + v.items.length + ' itens' + (v === live ? ' · em uso hoje' : v.from > today() ? ' · começa no futuro' : ' · encerrada') + '</small></span>' + (v === E ? '<b>editando</b>' : '<span>›</span>') + '</button>').join('') +
     '<p class="muted">Editando: <b>' + esc(vname(E)) + '</b>' + (nextV ? ', até ' + fmtDay(addDays(nextV.from, -1)) : '') + '. Mudanças aqui valem para todos os dias desta versão. Para mudar só daqui para frente, crie uma nova rotina a partir de uma data.</p>' +
     '<div class="row"><button data-a="editversion">Renomear / mudar data</button></div></section>';
-  h += '<div class="row"><h2 class="grow">Blocos e itens</h2><button data-a="newblock">+ Bloco</button></div><p class="muted">Toque num item para mudar nome, dias, ordem ou vínculo com Ritual, Cuidado e Ninho.</p>';
+  h += '<div class="row"><h2 class="grow">Blocos e itens</h2><button data-a="newblock">+ Bloco</button></div><p class="muted">Toque num item para escolher em quais tipos de manhã ele aparece. Você também pode ajustar os dias, a ordem e os vínculos com seus apps.</p>';
   for (const b of blocksSorted(E)) {
     const items = E.items.filter(i => i.block === b.id).sort((a, c) => a.order - c.order);
     const tops = items.filter(i => !i.parent);
     h += '<section class="card"><div class="row"><h3 class="grow">' + esc(b.name) + '<small>' + esc(b.window) + ' · ' + items.length + ' itens</small></h3><button data-a="editblock" data-id="' + esc(b.id) + '">Editar</button><button data-a="newitem" data-id="' + esc(b.id) + '">+ Item</button></div>' +
-      (tops.map(i => [i, ...items.filter(k => k.parent === i.id)]).flat().map(i => '<button class="line' + (i.parent ? ' kid' : '') + '" data-a="edititem" data-id="' + esc(i.id) + '">' + itemPic(i) + '<span>' + esc(splitEmoji(i.name)[0]) + '<small>' + esc(daysLabel(i.days)) + (i.links.length ? ' · ' + i.links.map(l => SRC[l.s]).join(', ') : '') + '</small></span><span>›</span></button>').join('') || '<p class="muted">Bloco vazio. Itens do Ritual, Cuidado e Ninho podem aparecer aqui conforme o dia.</p>') + '</section>';
+      (tops.map(i => [i, ...items.filter(k => k.parent === i.id)]).flat().map(i => '<button class="line' + (i.parent ? ' kid' : '') + '" data-a="edititem" data-id="' + esc(i.id) + '">' + itemPic(i) + '<span>' + esc(splitEmoji(i.name)[0]) + '<small>' + esc(daysLabel(i.days)) + (i.mornings?.length ? ' · ' + esc(i.mornings.map(type => MORNING_TYPES.get(type)).join(' / ')) : '') + (i.links.length ? ' · ' + i.links.map(l => SRC[l.s]).join(', ') : '') + '</small></span><span>›</span></button>').join('') || '<p class="muted">Bloco vazio. Itens do Ritual, Cuidado e Ninho podem aparecer aqui conforme o dia.</p>') + '</section>';
   }
   h += '<section class="card"><h3>Atualizar a partir do Todoist</h3><p class="muted">No Todoist, abra o subprojeto (ex.: “Acordar 🌞”) → ⋯ → Exportar como CSV. Depois escolha o bloco e o arquivo aqui. A ordem e os dias são substituídos; vínculos de itens com o mesmo nome são mantidos.</p><label>Bloco<select id="csvblock">' + blocksSorted().map(b => '<option value="' + esc(b.id) + '">' + esc(b.name) + '</option>').join('') + '<option value="__new">Novo bloco (nome do arquivo)</option></select></label><input type="file" id="csvfile" accept=".csv,text/csv"><small id="csvmsg"></small></section>';
   h += '<section class="card"><h3>Backup</h3><div class="row"><button data-a="export">Exportar backup</button><button data-a="import">Importar backup</button><input type="file" id="importfile" accept="application/json,.json" hidden></div></section>';
@@ -568,6 +588,10 @@ function dialog(title, body, onSave, onDelete) {
   modal.showModal();
 }
 const daysField = sel => '<fieldset class="days"><legend>Dias</legend>' + WEEK_ORDER.map(d => '<label><input type="checkbox" name="day" value="' + d + '"' + (sel.includes(d) ? ' checked' : '') + '>' + WD[d] + '</label>').join('') + '<span class="quick"><button type="button" data-q="0,1,2,3,4,5,6">Todo dia</button><button type="button" data-q="1,2,3,4,5">Dias úteis</button></span></fieldset>';
+function morningField(types = []) {
+  return '<fieldset><legend>Em quais manhãs aparece?</legend><p class="muted">Deixe todas desmarcadas para mostrar este item em qualquer manhã, inclusive antes de escolher o tipo do dia. Subitens acompanham o tipo do item principal.</p>' +
+    [...MORNING_TYPES].map(([type, label]) => '<label><input type="checkbox" name="morning" style="width:auto" value="' + type + '"' + (types.includes(type) ? ' checked' : '') + '> ' + label + '</label>').join('') + '</fieldset>';
+}
 function linkPicker(links) {
   const has = l => links.some(x => x.s === l.s && String(x.id) === String(l.id));
   const all = [...(src.ritual.ok ? R.catalog() : []), ...(src.cuidado.ok ? C.catalog() : []), ...(src.ninho.ok ? N.catalog() : [])];
@@ -601,7 +625,7 @@ function itemDialog(it, blockId, vidIn) {
     picField(it) + '<label>Nome<input name="name" required maxlength="160" value="' + esc(it.name) + '"></label><label>Observação<input name="note" maxlength="300" value="' + esc(it.note) + '"></label>' +
     '<label>Bloco<select name="block">' + blocksSorted().map(b => '<option value="' + esc(b.id) + '"' + (b.id === it.block ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select></label>' +
     '<label>Dentro de<select name="parent"><option value="">— item principal —</option>' + tops.map(i => '<option value="' + esc(i.id) + '"' + (i.id === it.parent ? ' selected' : '') + '>' + esc(i.name) + '</option>').join('') + '</select></label>' +
-    '<label>Posição no bloco<input name="order" type="number" step="0.5" value="' + it.order + '"></label>' + daysField(it.days) + linkPicker(it.links),
+    '<label>Posição no bloco<input name="order" type="number" step="0.5" value="' + it.order + '"></label>' + daysField(it.days) + morningField(it.mornings) + linkPicker(it.links),
     f => {
       const name = stripNum(String(f.get('name'))).trim(); if (!name) throw new Error('Dê um nome ao item.');
       const days = f.getAll('day').map(Number); if (!days.length) throw new Error('Escolha pelo menos um dia.');
@@ -611,7 +635,7 @@ function itemDialog(it, blockId, vidIn) {
       if (pt === 'photo' && !src) throw new Error('Escolha uma foto ou outra opção de imagem.');
       if (pt === 'emoji' && !em) throw new Error('Digite um emoji.');
       const img = pt === 'photo' ? { t: 'photo', src } : pt === 'emoji' ? { t: 'emoji', emoji: em } : null;
-      const upd = { name, note: String(f.get('note')).trim(), block, parent, order: Number(f.get('order')) || 0, days, links, img };
+      const upd = { name, note: String(f.get('note')).trim(), block, parent, order: Number(f.get('order')) || 0, days, mornings: f.getAll('morning').filter(type => MORNING_TYPES.has(type)), links, img };
       const id = it.id;
       change(s => { const v = vOf(s, vid); if (!v) return; const x = v.items.find(i => i.id === id); if (x) Object.assign(x, upd); else v.items.push({ id, ...upd }); });
     },
@@ -682,10 +706,14 @@ async function importCsv(file, blockSel) {
   if (!tasks.length) throw new Error('Nenhuma tarefa no arquivo.');
   const blockId = blockSel === '__new' ? uid() : blockSel, blockName = file.name.replace(/\.csv$/i, '');
   const V = ed(), vid = V.id, old = V.items.filter(i => i.block === blockId); let parent = null, skipped = 0;
+  const matched = new Set();
   const items = tasks.map((r, n) => {
     const days = recurDays(r[DT]); if (!days) skipped++;
-    const name = stripNum(r[CT]).trim(), id = (old.find(o => stripNum(o.name) === name))?.id || uid(), sub = Number(r[IN]) > 1;
-    const it = { id, block: blockId, name, note: (r[DS] || '').trim(), days: days || [0, 1, 2, 3, 4, 5, 6], order: n, parent: sub ? parent : null, links: old.find(o => stripNum(o.name) === name)?.links || [] };
+    const name = stripNum(r[CT]).trim(), sub = Number(r[IN]) > 1;
+    const existing = old.find(o => !matched.has(o.id) && stripNum(o.name) === name);
+    const id = existing?.id || uid();
+    matched.add(id);
+    const it = { id, block: blockId, name, note: (r[DS] || '').trim(), days: days || [0, 1, 2, 3, 4, 5, 6], order: n, parent: sub ? parent : null, links: existing?.links || [], mornings: existing?.mornings || [], img: existing?.img || null };
     if (!sub) parent = id; return it;
   });
   const win = meta && DS >= 0 ? (meta[DS] || '').trim() : '';
@@ -693,7 +721,9 @@ async function importCsv(file, blockSel) {
     const s = vOf(st, vid); if (!s) return;
     if (!s.blocks.some(b => b.id === blockId)) s.blocks.push({ id: blockId, name: blockName, window: win, order: Math.max(-1, ...s.blocks.map(b => b.order)) + 1 });
     else if (win) s.blocks.find(b => b.id === blockId).window = win;
-    s.items = s.items.filter(i => i.block !== blockId).concat(items);
+    const retained = s.items.filter(i => i.block === blockId && i.mornings?.length && !matched.has(i.id));
+    const surviving = new Set([...items, ...retained].map(i => i.id));
+    s.items = s.items.filter(i => i.block !== blockId).concat(items, retained.map(i => surviving.has(i.parent) ? i : { ...i, parent: null }));
   });
   return items.length + ' itens importados.' + (skipped ? ' ' + skipped + ' sem repetição reconhecida ficaram como “todo dia”.' : '');
 }
@@ -756,7 +786,15 @@ document.addEventListener('click', e => { if (e.target.closest('.handle')) e.pre
 document.addEventListener('toggle', e => { const d = e.target; if (d.matches?.('details.block')) open[day + d.dataset.block] = d.open; }, true);
 document.addEventListener('change', async e => {
   const el = e.target;
-  if (el.dataset.place) { const s = el.dataset.place, k = el.dataset.key, v = el.value; change(st => { if (v) st.placement[s][k] = v; else delete st.placement[s][k]; }); }
+  if (el.id === 'morning-type') {
+    const selectedDay = day, type = el.value;
+    change(st => {
+      st.morningByDay = st.morningByDay || {};
+      if (MORNING_TYPES.has(type)) st.morningByDay[selectedDay] = type;
+      else delete st.morningByDay[selectedDay];
+    });
+  }
+  else if (el.dataset.place) { const s = el.dataset.place, k = el.dataset.key, v = el.value; change(st => { if (v) st.placement[s][k] = v; else delete st.placement[s][k]; }); }
   else if (el.id === 'csvfile' && el.files[0]) { try { $('csvmsg').textContent = await importCsv(el.files[0], $('csvblock').value); } catch (err) { $('csvmsg').textContent = err.message; } }
   else if (el.id === 'importfile' && el.files[0]) {
     try { const j = JSON.parse(await el.files[0].text()); const d = j && j.app === 'compasso' ? j.data : j; if (!valid(d)) throw new Error('Arquivo incompatível com o Sequência. Nada foi alterado.'); if (!confirm('Substituir toda a rotina pelo backup?')) return; const fresh = normalize(clone(d)); change(s => { Object.keys(s).forEach(k => delete s[k]); Object.assign(s, clone(fresh)); }); alert('Backup importado.'); }
