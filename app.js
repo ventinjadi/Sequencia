@@ -68,8 +68,12 @@ function nextMorning(current, choice) {
   if (options[1]) return 'study';
   return 'neither';
 }
-const matchesMorning = (item, type) => !item.mornings?.length || item.mornings.includes(type);
-const empty = () => ({ v: 2, versions: [{ id: 'v1', from: FIRST_DAY, name: '', blocks: [], items: [], pos: {} }], checks: {}, morningByDay: {}, housePos: {}, placement: { ritual: {}, cuidado: {}, ninho: {} } });
+const hasGym = type => type === 'gym' || type === 'study-gym';
+const directFor = d => hasGym(morningFor(d)) && state.directWorkByDay?.[d] === true;
+const matchesMorning = (item, type, direct = false) =>
+  (!item.mornings?.length || item.mornings.includes(type)) &&
+  (item.directWork === 'only' ? direct : item.directWork === 'exclude' ? !direct : true);
+const empty = () => ({ v: 2, versions: [{ id: 'v1', from: FIRST_DAY, name: '', blocks: [], items: [], pos: {} }], checks: {}, morningByDay: {}, directWorkByDay: {}, housePos: {}, placement: { ritual: {}, cuidado: {}, ninho: {} } });
 function validVersion(v) {
   return v && typeof v.id === 'string' && DATE.test(v.from) && Array.isArray(v.blocks) && Array.isArray(v.items) &&
     v.blocks.every(b => b && typeof b.id === 'string' && typeof b.name === 'string') &&
@@ -84,11 +88,12 @@ function normalize(d) {
   if (!Array.isArray(d.versions)) { d.versions = [{ id: 'v1', from: FIRST_DAY, name: '', blocks: d.blocks, items: d.items, pos: d.pos || {} }]; delete d.blocks; delete d.items; delete d.pos; d.v = 2; }
   d.versions.sort((a, b) => a.from.localeCompare(b.from));
   d.morningByDay = Object.fromEntries(Object.entries(d.morningByDay || {}).filter(([day, type]) => DATE.test(day) && MORNING_TYPES.has(type)));
+  d.directWorkByDay = Object.fromEntries(Object.entries(d.directWorkByDay || {}).filter(([day, active]) => DATE.test(day) && active === true && hasGym(d.morningByDay[day])));
   d.housePos = d.housePos && typeof d.housePos === 'object' ? d.housePos : {};
   d.placement = d.placement || {}; for (const k of ['ritual', 'cuidado', 'ninho']) d.placement[k] = d.placement[k] || {};
   for (const v of d.versions) {
     v.name = v.name || ''; v.pos = v.pos && typeof v.pos === 'object' ? v.pos : {};
-    for (const i of v.items) { i.mornings = Array.isArray(i.mornings) ? [...new Set(i.mornings.filter(type => MORNING_TYPES.has(type)))] : []; i.links = Array.isArray(i.links) ? i.links : []; i.note = i.note || ''; i.parent = i.parent || null; i.order = Number(i.order) || 0; }
+    for (const i of v.items) { i.mornings = Array.isArray(i.mornings) ? [...new Set(i.mornings.filter(type => MORNING_TYPES.has(type)))] : []; i.directWork = ['only', 'exclude'].includes(i.directWork) ? i.directWork : ''; i.links = Array.isArray(i.links) ? i.links : []; i.note = i.note || ''; i.parent = i.parent || null; i.order = Number(i.order) || 0; }
     v.blocks.forEach((b, n) => { b.window = b.window || ''; b.order = Number.isFinite(b.order) ? b.order : n; });
   }
   return d;
@@ -260,7 +265,7 @@ function catalogEntry(l) {
 const blocksSorted = (v = ed()) => [...v.blocks].sort((a, b) => a.order - b.order);
 const linkKey = l => l.s + ':' + l.id;
 function plan(d) {
-  const w = wd(d), V = ver(d), morning = morningFor(d);
+  const w = wd(d), V = ver(d), morning = morningFor(d), direct = directFor(d);
   const sources = [...R.entries(d), ...C.entries(d), ...N.entries(d)];
   const byKey = new Map(sources.map(e => [linkKey(e), e]));
   const linked = new Set(V.items.flatMap(i => i.links.map(linkKey)));
@@ -274,7 +279,7 @@ function plan(d) {
   const byId = new Map(V.items.map(i => [i.id, i]));
   const due = V.items.filter(i => {
     const parent = byId.get(i.parent);
-    return i.days.includes(w) && matchesMorning(i, morning) && (!parent || matchesMorning(parent, morning));
+    return i.days.includes(w) && matchesMorning(i, morning, direct) && (!parent || matchesMorning(parent, morning, direct));
   }).sort((a, b) => a.order - b.order);
   for (const i of [...due.filter(i => !i.parent), ...due.filter(i => i.parent)]) {
     const ent = i.links.map(l => byKey.get(linkKey(l))).filter(Boolean);
@@ -379,7 +384,7 @@ function viewToday() {
   ];
   h += '<section class="card"><h3 id="morning-title">O que tem nesta manhã?</h3><div class="row chips" role="group" aria-labelledby="morning-title">' +
     choices.map(([id, label, active]) => '<button type="button" data-a="morning" data-id="' + id + '" aria-pressed="' + active + '"' + (active ? ' class="on"' : '') + '>' + label + '</button>').join('') +
-    '</div></section>';
+    '</div>' + (hasGym(morning) ? '<div class="row chips" style="margin-top:8px"><button type="button" data-a="directwork" aria-pressed="' + directFor(day) + '"' + (directFor(day) ? ' class="on"' : '') + '>Sem Renan — ir direto ao trabalho</button></div>' : '') + '</section>';
   if (!blocks.length) h += '<p class="empty">Nada planejado para este dia.</p>'; else h += '<small class="hint">Segure os seis pontinhos e arraste para mudar a ordem ou levar para outro bloco.</small>';
   for (const x of blocks) {
     const isOpen = open[day + x.b.id] ?? (x.b.id === cur || (cur === null && x.done < x.total));
@@ -613,9 +618,9 @@ function dialog(title, body, onSave, onDelete) {
   modal.showModal();
 }
 const daysField = sel => '<fieldset class="days"><legend>Dias</legend>' + WEEK_ORDER.map(d => '<label><input type="checkbox" name="day" value="' + d + '"' + (sel.includes(d) ? ' checked' : '') + '>' + WD[d] + '</label>').join('') + '<span class="quick"><button type="button" data-q="0,1,2,3,4,5,6">Todo dia</button><button type="button" data-q="1,2,3,4,5">Dias úteis</button></span></fieldset>';
-function morningField(types = []) {
+function morningField(types = [], direct = '') {
   return '<fieldset><legend>Em quais manhãs aparece?</legend><p class="muted">Deixe todas desmarcadas para mostrar este item em qualquer manhã, inclusive antes de escolher o tipo do dia. Subitens acompanham o tipo do item principal.</p>' +
-    [...MORNING_TYPES].map(([type, label]) => '<label><input type="checkbox" name="morning" style="width:auto" value="' + type + '"' + (types.includes(type) ? ' checked' : '') + '> ' + label + '</label>').join('') + '</fieldset>';
+    [...MORNING_TYPES].map(([type, label]) => '<label><input type="checkbox" name="morning" style="width:auto" value="' + type + '"' + (types.includes(type) ? ' checked' : '') + '> ' + label + '</label>').join('') + '<label style="margin-top:10px">Ida direta ao trabalho (sem Renan)<select name="directWork"><option value="">Indiferente</option><option value="only"' + (direct === 'only' ? ' selected' : '') + '>Só quando ir direto ao trabalho</option><option value="exclude"' + (direct === 'exclude' ? ' selected' : '') + '>Não mostrar quando ir direto ao trabalho</option></select></label></fieldset>';
 }
 function linkPicker(links) {
   const has = l => links.some(x => x.s === l.s && String(x.id) === String(l.id));
@@ -650,7 +655,7 @@ function itemDialog(it, blockId, vidIn) {
     picField(it) + '<label>Nome<input name="name" required maxlength="160" value="' + esc(it.name) + '"></label><label>Observação<input name="note" maxlength="300" value="' + esc(it.note) + '"></label>' +
     '<label>Bloco<select name="block">' + blocksSorted().map(b => '<option value="' + esc(b.id) + '"' + (b.id === it.block ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select></label>' +
     '<label>Dentro de<select name="parent"><option value="">— item principal —</option>' + tops.map(i => '<option value="' + esc(i.id) + '"' + (i.id === it.parent ? ' selected' : '') + '>' + esc(i.name) + '</option>').join('') + '</select></label>' +
-    '<label>Posição no bloco<input name="order" type="number" step="0.5" value="' + it.order + '"></label>' + daysField(it.days) + morningField(it.mornings) + linkPicker(it.links),
+    '<label>Posição no bloco<input name="order" type="number" step="0.5" value="' + it.order + '"></label>' + daysField(it.days) + morningField(it.mornings, it.directWork) + linkPicker(it.links),
     f => {
       const name = stripNum(String(f.get('name'))).trim(); if (!name) throw new Error('Dê um nome ao item.');
       const days = f.getAll('day').map(Number); if (!days.length) throw new Error('Escolha pelo menos um dia.');
@@ -660,7 +665,7 @@ function itemDialog(it, blockId, vidIn) {
       if (pt === 'photo' && !src) throw new Error('Escolha uma foto ou outra opção de imagem.');
       if (pt === 'emoji' && !em) throw new Error('Digite um emoji.');
       const img = pt === 'photo' ? { t: 'photo', src } : pt === 'emoji' ? { t: 'emoji', emoji: em } : null;
-      const upd = { name, note: String(f.get('note')).trim(), block, parent, order: Number(f.get('order')) || 0, days, mornings: f.getAll('morning').filter(type => MORNING_TYPES.has(type)), links, img };
+      const upd = { name, note: String(f.get('note')).trim(), block, parent, order: Number(f.get('order')) || 0, days, mornings: f.getAll('morning').filter(type => MORNING_TYPES.has(type)), directWork: ['only','exclude'].includes(f.get('directWork')) ? f.get('directWork') : '', links, img };
       const id = it.id;
       change(s => { const v = vOf(s, vid); if (!v) return; const x = v.items.find(i => i.id === id); if (x) Object.assign(x, upd); else v.items.push({ id, ...upd }); });
     },
@@ -738,7 +743,7 @@ async function importCsv(file, blockSel) {
     const existing = old.find(o => !matched.has(o.id) && stripNum(o.name) === name);
     const id = existing?.id || uid();
     matched.add(id);
-    const it = { id, block: blockId, name, note: (r[DS] || '').trim(), days: days || [0, 1, 2, 3, 4, 5, 6], order: n, parent: sub ? parent : null, links: existing?.links || [], mornings: existing?.mornings || [], img: existing?.img || null };
+    const it = { id, block: blockId, name, note: (r[DS] || '').trim(), days: days || [0, 1, 2, 3, 4, 5, 6], order: n, parent: sub ? parent : null, links: existing?.links || [], mornings: existing?.mornings || [], directWork: existing?.directWork || '', img: existing?.img || null };
     if (!sub) parent = id; return it;
   });
   const win = meta && DS >= 0 ? (meta[DS] || '').trim() : '';
@@ -746,7 +751,7 @@ async function importCsv(file, blockSel) {
     const s = vOf(st, vid); if (!s) return;
     if (!s.blocks.some(b => b.id === blockId)) s.blocks.push({ id: blockId, name: blockName, window: win, order: Math.max(-1, ...s.blocks.map(b => b.order)) + 1 });
     else if (win) s.blocks.find(b => b.id === blockId).window = win;
-    const retained = s.items.filter(i => i.block === blockId && i.mornings?.length && !matched.has(i.id));
+    const retained = s.items.filter(i => i.block === blockId && (i.mornings?.length || i.directWork) && !matched.has(i.id));
     const surviving = new Set([...items, ...retained].map(i => i.id));
     s.items = s.items.filter(i => i.block !== blockId).concat(items, retained.map(i => surviving.has(i.parent) ? i : { ...i, parent: null }));
   });
@@ -768,8 +773,20 @@ document.addEventListener('click', e => {
     change(st => {
       st.morningByDay = st.morningByDay || {};
       st.morningByDay[selectedDay] = type;
+      if (!hasGym(type) && st.directWorkByDay) delete st.directWorkByDay[selectedDay];
     });
     document.querySelector('[data-a="morning"][data-id="' + id + '"]')?.focus({ preventScroll: true });
+  }
+  else if (a === 'directwork') {
+    const selectedDay = day;
+    if (!hasGym(morningFor(selectedDay))) return;
+    const active = !directFor(selectedDay);
+    change(st => {
+      st.directWorkByDay = st.directWorkByDay || {};
+      if (active && hasGym(st.morningByDay?.[selectedDay])) st.directWorkByDay[selectedDay] = true;
+      else delete st.directWorkByDay[selectedDay];
+    });
+    document.querySelector('[data-a="directwork"]')?.focus({ preventScroll: true });
   }
   else if (a === 'prev') { day = addDays(day, -1); render(); }
   else if (a === 'next') { day = addDays(day, 1); render(); }
