@@ -84,11 +84,26 @@ function valid(d) {
   if (Array.isArray(d.versions)) return d.versions.length > 0 && d.versions.every(validVersion);
   return validVersion({ id: 'v1', from: FIRST_DAY, blocks: d.blocks, items: d.items }); // formato antigo, sem versões
 }
+const REASONS = { esqueci: 'Esqueci', acabou: 'Produto acabou', tempo: 'Sem tempo', naoprecisou: 'Não precisou', outro: 'Outro motivo' };
+const REASON_MAX = 60;
+const plain = t => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const findReason = (st, t) => st.reasons.find(x => plain(x) === plain(t));
+const addReason = (st, t) => { if (!findReason(st, t)) st.reasons.push(t); };
+// motivo escrito por ela: fica em “m”; nos registros antigos estava na observação (“n”)
+const ownReason = x => x && x.r === 'outro' ? String(x.m ?? x.n ?? '').trim() : '';
+const noteOf = x => x && (x.r !== 'outro' || x.m !== undefined) ? x.n || '' : '';
+const reasonLabel = x => ownReason(x) || REASONS[x.r] || 'Não feito';
 function normalize(d) {
   if (!Array.isArray(d.versions)) { d.versions = [{ id: 'v1', from: FIRST_DAY, name: '', blocks: d.blocks, items: d.items, pos: d.pos || {} }]; delete d.blocks; delete d.items; delete d.pos; d.v = 2; }
   d.versions.sort((a, b) => a.from.localeCompare(b.from));
   d.morningByDay = Object.fromEntries(Object.entries(d.morningByDay || {}).filter(([day, type]) => DATE.test(day) && MORNING_TYPES.has(type)));
   d.directWorkByDay = Object.fromEntries(Object.entries(d.directWorkByDay || {}).filter(([day, active]) => DATE.test(day) && active === true && hasGym(d.morningByDay[day])));
+  // motivos próprios de “não fiz”; na primeira vez, aproveita os que já tinham sido escritos em “Outro motivo”
+  if (!Array.isArray(d.reasons)) {
+    d.reasons = [];
+    for (const k of Object.keys(d.checks).sort()) for (const c of Object.values(d.checks[k] || {})) { const t = ownReason(c); if (t && t.length <= REASON_MAX) addReason(d, t); }
+  }
+  d.reasons = d.reasons.filter(t => typeof t === 'string' && t.trim());
   d.housePos = d.housePos && typeof d.housePos === 'object' ? d.housePos : {};
   d.placement = d.placement || {}; for (const k of ['ritual', 'cuidado', 'ninho']) d.placement[k] = d.placement[k] || {};
   for (const v of d.versions) {
@@ -358,8 +373,7 @@ function rowHtml(r, kid, num) {
   return line('item' + SEP + r.i.id, r.done, r.skip, pic, title, (r.ent.length && r.i.note ? '<small>' + esc(r.i.note) + '</small>' : '') + desc, kid ? 'kid' : '', '', num);
 }
 const SEP = '\u001f'; // separador das chaves (ids do Cuidado têm “|”)
-const REASONS = { esqueci: 'Esqueci', acabou: 'Produto acabou', tempo: 'Sem tempo', naoprecisou: 'Não precisou', outro: 'Outro motivo' };
-const skipText = x => '✗ ' + esc(REASONS[x.r] || 'Não feito') + (x.n ? ' · ' + esc(x.n) : '') + (x.et === 'added' ? ' · na lista do Etiqueta' : x.et === 'already' ? ' · já estava na lista do Etiqueta' : '');
+const skipText = x => '✗ ' + esc(reasonLabel(x)) + (noteOf(x) ? ' · ' + esc(noteOf(x)) : '') + (x.et === 'added' ? ' · na lista do Etiqueta' : x.et === 'already' ? ' · já estava na lista do Etiqueta' : '');
 // uma linha da lista: ✓ à esquerda (feito), ✗ à direita (não fiz, com o motivo)
 function line(key, done, skip, pic, title, body, cls, tail, num) {
   return '<div class="it' + (cls ? ' ' + cls : '') + (done ? ' done' : '') + (skip ? ' skip' : '') + '">' +
@@ -479,8 +493,8 @@ function viewSources() {
 }
 function viewHistory() {
   let h = '<h2>Últimos 21 dias</h2><p class="muted">Verde é o que foi feito; cinza é o que você registrou como não feito. “reg.” é quanto da rotina do dia ganhou um registro, ✓ ou ✗.</p>';
-  const why = {}; for (let k = 0; k < 30; k++) { const c = state.checks[addDays(today(), -k)] || {}; for (const v of Object.values(c)) if (v && typeof v === 'object' && v.r) why[v.r] = (why[v.r] || 0) + 1; }
-  if (Object.keys(why).length) h += '<section class="card"><h3>Por que não fiz · últimos 30 dias</h3>' + Object.entries(why).sort((a, b) => b[1] - a[1]).map(([r, n]) => '<div class="whyrow"><span>' + esc(REASONS[r] || r) + '</span><b>' + n + '</b></div>').join('') + '</section>';
+  const why = {}; for (let k = 0; k < 30; k++) { const c = state.checks[addDays(today(), -k)] || {}; for (const v of Object.values(c)) if (v && typeof v === 'object' && v.r) { const t = reasonLabel(v); why[t] = (why[t] || 0) + 1; } }
+  if (Object.keys(why).length) h += '<section class="card"><h3>Por que não fiz · últimos 30 dias</h3>' + Object.entries(why).sort((a, b) => b[1] - a[1]).map(([r, n]) => '<div class="whyrow"><span>' + esc(r) + '</span><b>' + n + '</b></div>').join('') + '</section>';
   h += '<section class="card">';
   for (let k = 0; k < 21; k++) {
     const d = addDays(today(), -k), bl = plan(d), t = bl.reduce((n, x) => n + x.total, 0), dn = bl.reduce((n, x) => n + x.done, 0), sk = bl.reduce((n, x) => n + x.skipped, 0), p = t ? Math.round(100 * dn / t) : 0, rg = t ? Math.round(100 * (dn + sk) / t) : 0;
@@ -573,15 +587,25 @@ async function skipDialog(key) {
   if (kind === 'item') { const r = findRow(a); if (!r) return; name = splitEmoji(r.i.name)[0]; guess = (r.ent.find(e => e.etq) || r.linksAll.find(e => e.etq))?.etq || ''; }
   else if (kind === 'src') { const e = findExtra(a, b); if (!e) return; name = e.name; guess = e.etq || ''; }
   else { const e = findHouse(a); if (!e) return; name = e.name; }
-  const c0 = state.checks[d]?.[mk], cur = c0 && typeof c0 === 'object' ? c0 : null, r0 = cur?.r || '';
+  const c0 = state.checks[d]?.[mk], cur = c0 && typeof c0 === 'object' ? c0 : null, own0 = ownReason(cur), saved0 = own0 && findReason(state, own0), r0 = saved0 ? 'm:' + saved0 : cur?.r || '';
+  const opt = (v, t, del) => '<label class="rs"><input type="radio" name="r" value="' + esc(v) + '"' + (r0 === v ? ' checked' : '') + ' required><span>' + esc(t) + '</span>' + (del ? '<button type="button" class="rsdel" data-rsdel="' + esc(t) + '" aria-label="Tirar “' + esc(t) + '” da lista">×</button>' : '') + '</label>';
   dialog('Não fiz', '<p class="muted"><b>' + esc(name) + '</b> · ' + esc(longDate(d)) + '</p><fieldset class="reasons"><legend>Por quê?</legend>' +
-    Object.entries(REASONS).map(([k, t]) => '<label class="rs"><input type="radio" name="r" value="' + k + '"' + (r0 === k ? ' checked' : '') + ' required><span>' + t + '</span></label>').join('') + '</fieldset>' +
+    Object.entries(REASONS).filter(([k]) => k !== 'outro').map(([k, t]) => opt(k, t)).join('') + state.reasons.map(t => opt('m:' + t, t, true)).join('') + opt('outro', REASONS.outro) + '</fieldset>' +
+    '<div id="ownbox" hidden><label>Qual motivo?<input name="own" maxlength="' + Math.max(REASON_MAX, own0.length) + '" autocomplete="off" value="' + esc(saved0 ? '' : own0) + '" placeholder="ex.: visita em casa"></label><p class="muted">Fica salvo na lista para as próximas vezes.</p></div>' +
     '<div id="etqbox" hidden><label>Produto no Etiqueta<select name="et" id="etsel"><option value="">Carregando…</option></select></label><label class="inline"><input type="checkbox" name="addlist" checked> Pôr na lista de compras do Etiqueta</label></div>' +
-    '<label>Observação (opcional)<input name="n" maxlength="200" value="' + esc(cur?.n || '') + '" placeholder="ex.: acabou ontem; comprar o de 300 ml"></label>' +
+    '<label>Observação (opcional)<input name="n" maxlength="200" value="' + esc(noteOf(cur)) + '" placeholder="ex.: acabou ontem; comprar o de 300 ml"></label>' +
     (cur ? '<p><button type="button" id="unskip">Apagar este registro</button></p>' : ''),
     f => {
-      const r = String(f.get('r') || ''); if (!REASONS[r]) throw new Error('Escolha um motivo.');
-      const rec = { x: 1, r, n: String(f.get('n') || '').trim(), at: new Date().toISOString() };
+      let r = String(f.get('r') || ''), own = '';
+      if (r.startsWith('m:')) { own = r.slice(2); r = 'outro'; }
+      else if (r === 'outro') {
+        own = String(f.get('own') || '').replace(/\s+/g, ' ').trim();
+        const std = Object.keys(REASONS).find(k => plain(REASONS[k]) === plain(own));
+        if (std) { r = std; own = ''; }
+        else if (own) { own = findReason(state, own) || own; if (own !== own0) change(s => addReason(s, own)); }
+      }
+      if (!REASONS[r]) throw new Error('Escolha um motivo.');
+      const rec = { x: 1, r, ...(r === 'outro' ? { m: own } : {}), n: String(f.get('n') || '').trim(), at: new Date().toISOString() };
       const et = r === 'acabou' ? String(f.get('et') || '') : '';
       if (et) { rec.p = et; if (cur?.p === et && cur.et) rec.et = cur.et; }
       saveSkip(key, rec);
@@ -598,8 +622,13 @@ async function skipDialog(key) {
     try { const list = await loadEtiqueta(), sel = cur?.p || guess; $('etsel').innerHTML = '<option value="">— não registrar no Etiqueta —</option>' + [...list].sort((x, y) => x.name.localeCompare(y.name, 'pt-BR')).map(p => '<option value="' + esc(p.id) + '"' + (p.id === sel ? ' selected' : '') + '>' + esc(p.name + (p.brand ? ' · ' + p.brand : '')) + '</option>').join(''); }
     catch (e) { $('etsel').innerHTML = '<option value="">Não consegui abrir o Etiqueta</option>'; }
   }
-  const sync = () => { box.hidden = modal.querySelector('input[name=r]:checked')?.value !== 'acabou'; if (!box.hidden) fill(); };
-  modal.querySelectorAll('input[name=r]').forEach(x => x.onchange = sync); sync();
+  const sync = () => { const v = modal.querySelector('input[name=r]:checked')?.value; box.hidden = v !== 'acabou'; $('ownbox').hidden = v !== 'outro'; if (!box.hidden) fill(); };
+  modal.querySelectorAll('input[name=r]').forEach(x => x.onchange = () => { sync(); if (x.value === 'outro') modal.querySelector('input[name=own]').focus(); }); sync();
+  modal.querySelectorAll('[data-rsdel]').forEach(b => b.onclick = e => {
+    e.preventDefault(); const t = b.dataset.rsdel;
+    if (!confirm('Tirar “' + t + '” da lista de motivos? Os registros antigos continuam iguais.')) return;
+    change(s => { s.reasons = s.reasons.filter(x => x !== t); }); b.closest('.rs').remove(); sync();
+  });
 }
 async function toggleExtra(s, sid, val) {
   const e = findExtra(s, sid); if (!e) return;
