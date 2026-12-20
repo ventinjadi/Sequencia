@@ -111,6 +111,13 @@ function normalize(d) {
   d.reasonOut = { ...OUT_DEFAULT, ...(d.reasonOut && typeof d.reasonOut === 'object' ? d.reasonOut : {}) };
   d.reasons = d.reasons.filter(t => typeof t === 'string' && t.trim());
   d.housePos = d.housePos && typeof d.housePos === 'object' ? d.housePos : {};
+  // tarefas adiadas: pushed[dia de origem][chave] = { to: dia, block: bloco de destino, home: bloco de origem }
+  const pushed = {};
+  for (const [o, recs] of Object.entries(d.pushed && typeof d.pushed === 'object' ? d.pushed : {})) {
+    if (!DATE.test(o) || !recs || typeof recs !== 'object') continue;
+    for (const [k, r] of Object.entries(recs)) if (r && DATE.test(r.to) && r.to >= o && typeof r.block === 'string') (pushed[o] = pushed[o] || {})[k] = r;
+  }
+  d.pushed = pushed;
   d.placement = d.placement || {}; for (const k of ['ritual', 'cuidado', 'ninho']) d.placement[k] = d.placement[k] || {};
   for (const v of d.versions) {
     v.name = v.name || ''; v.pos = v.pos && typeof v.pos === 'object' ? v.pos : {};
@@ -285,7 +292,51 @@ function catalogEntry(l) {
 }
 const blocksSorted = (v = ed()) => [...v.blocks].sort((a, b) => a.order - b.order);
 const linkKey = l => l.s + ':' + l.id;
-function plan(d) {
+// bloco da noite: o que tem “noite” no nome; se não houver, o último que começa depois das 17h; senão, o último
+function nightBlock(d) {
+  const bs = blocksSorted(ver(d));
+  return (bs.find(b => /noit/i.test(plain(b.name))) || [...bs].reverse().find(b => (startMin(b.window) ?? -1) >= 17 * 60) || bs[bs.length - 1])?.id || '';
+}
+const whenLabel = (o, to) => to === o ? 'a noite' : to === addDays(o, 1) ? 'amanhã' : short(to);
+// aplica os adiamentos no dia: o que saiu daqui vai para a conta de outro dia; o que veio de outro bloco ou dia entra em x.pushed
+function applyPushes(d, blocks, find) {
+  const P = state.pushed || {}, mine = P[d] || {};
+  for (const x of blocks) {
+    for (const r of [...x.rows]) {
+      const rec = mine[r.i.id];
+      if (rec) { if (rec.to !== d) r.pushTo = rec; else if (find(rec.block) !== x) { x.rows.splice(x.rows.indexOf(r), 1); find(rec.block).pushed.push({ same: true, r, home: x.b.name }); continue; } }
+      for (const k of [...(r.kids || [])]) {
+        const kr = mine[k.i.id]; if (!kr) continue;
+        if (kr.to !== d) k.pushTo = kr; else if (find(kr.block) !== x) { r.kids.splice(r.kids.indexOf(k), 1); find(kr.block).pushed.push({ same: true, r: k, home: x.b.name }); }
+      }
+    }
+    for (const e of [...x.extras]) {
+      const rec = mine['x:' + linkKey(e)]; if (!rec) continue;
+      if (rec.to !== d) e.pushTo = rec; else if (find(rec.block) !== x) { x.extras.splice(x.extras.indexOf(e), 1); find(rec.block).pushed.push({ same: true, e, home: x.b.name }); }
+    }
+  }
+  for (const [o, recs] of Object.entries(P)) {
+    if (o === d) continue;
+    let raw = null;
+    const copy = (mk, r, e, kid) => {
+      const pkey = 'p:' + o + ':' + mk, c = state.checks[d]?.[pkey], ent = r ? r.ent : [e];
+      const done = c === true || (ent.length > 0 && ent.every(x => x.done));
+      return { same: false, from: o, mk, pkey, r, e, kid, done, skip: !done && c && typeof c === 'object' ? c : null };
+    };
+    for (const [mk, rec] of Object.entries(recs)) {
+      if (rec.to !== d) continue;
+      raw = raw || plan(o, true);
+      const tb = find(rec.block);
+      if (mk.startsWith('x:')) { const e = raw.flatMap(x => x.extras).find(e => 'x:' + linkKey(e) === mk); if (e) tb.pushed.push(copy(mk, null, e)); }
+      else {
+        const r = raw.flatMap(x => x.rows.flatMap(r => [r, ...(r.kids || [])])).find(r => r.i.id === mk); if (!r) continue;
+        tb.pushed.push(copy(mk, r, null));
+        if (!r.i.parent) for (const k of r.kids || []) if (!recs[k.i.id]) tb.pushed.push(copy(k.i.id, k, null, true));
+      }
+    }
+  }
+}
+function plan(d, raw = false) {
   const w = wd(d), V = ver(d), morning = morningFor(d), direct = directFor(d);
   const sources = [...R.entries(d), ...C.entries(d), ...N.entries(d)];
   const byKey = new Map(sources.map(e => [linkKey(e), e]));
@@ -321,21 +372,27 @@ function plan(d) {
     if (V.blockOf?.[linkKey(e)]) target = V.blockOf[linkKey(e)]; // movido para outro bloco pelos pontinhos
     if (target) find(target).extras.push(e);
   }
+  for (const x of blocks) x.pushed = [];
+  if (!raw) applyPushes(d, blocks, find);
   const pos = V.pos || {};
   for (const x of blocks) {
     x.list = [...x.rows.map(r => ({ k: 'i:' + r.i.id, o: r.i.order, r })), ...x.extras.filter(e => Number.isFinite(pos[linkKey(e)])).map(e => ({ k: linkKey(e), o: pos[linkKey(e)], e }))].sort((a, b) => a.o - b.o);
     const base = Math.max(-1, ...V.items.filter(i => i.block === x.b.id).map(i => i.order), ...x.list.map(z => z.o)) + 1;
     x.tail = x.extras.filter(e => !Number.isFinite(pos[linkKey(e)])).map((e, n) => ({ k: linkKey(e), o: base + n, e }));
     // fora da conta: pelo motivo; o subitem sem registro acompanha o item principal
-    for (const r of x.rows) { r.out = isOut(r.skip); for (const k of r.kids || []) k.out = isOut(k.skip) || (r.out && !k.done && !k.skip); }
-    for (const e of x.extras) e.out = isOut(e.skip);
+    // adiado para outro dia: sai da conta daqui e entra na conta do dia novo
+    const rowOut = r => { r.out = isOut(r.skip) || (!r.done && !!r.pushTo); for (const k of r.kids || []) k.out = isOut(k.skip) || (!k.done && !!k.pushTo) || (r.out && !k.done && !k.skip); };
+    for (const r of x.rows) rowOut(r);
+    for (const e of x.extras) e.out = isOut(e.skip) || (!e.done && !!e.pushTo);
+    for (const p of x.pushed) { if (p.same) { if (p.r) rowOut(p.r); else p.e.out = isOut(p.e.skip); } else p.out = isOut(p.skip); }
     for (const z of [...x.list, ...x.tail]) z.hid = z.r ? z.r.out && (z.r.kids || []).every(k => k.out) : z.e.out;
-    const all = x.rows.flatMap(r => [r, ...(r.kids || [])]);
+    const pin = x.pushed.flatMap(p => p.same ? (p.r ? [p.r, ...(p.r.kids || [])] : p.e.optional ? [] : [p.e]) : [p]);
+    const all = [...x.rows.flatMap(r => [r, ...(r.kids || [])]), ...pin];
     x.out = all.filter(r => r.out).length + x.extras.filter(e => e.out).length;
     const flat = all.filter(r => !r.out), req = x.extras.filter(e => !e.optional && !e.out);
     x.total = flat.length + req.length; x.done = flat.filter(r => r.done).length + req.filter(e => e.done).length; x.skipped = flat.filter(r => r.skip).length + req.filter(e => e.skip).length;
   }
-  return blocks.filter(x => x.rows.length || x.extras.length);
+  return blocks.filter(x => x.rows.length || x.extras.length || x.pushed.length);
 }
 const startMin = win => { const m = String(win || '').match(/(\d{1,2})\s*h\s*(\d{2})?/); return m ? (+m[1]) * 60 + (+(m[2] || 0)) : null; };
 function currentBlockId(blocks) {
@@ -373,15 +430,27 @@ function itemPic(i, ent = []) {
 }
 const chip = (s, t) => '<span class="src ' + s + '">' + esc(t) + '</span>';
 let open = {};
-function rowHtml(r, kid, num) {
-  const [title, emoji] = splitEmoji(r.i.name);
-  // imagem: a do item vinculado (foto do Ritual, ilustração do Cuidado, cômodo do Ninho); se não houver, o emoji do Todoist
-  const pic = '<span class="picbtn" data-editpic="' + esc(r.i.id) + '" title="Trocar imagem">' + itemPic(r.i, r.ent) + '</span>';
+const pushTag = (o, rec) => rec ? '<small class="late">→ Adiado para ' + esc(whenLabel(o, rec.to)) + '</small>' : '';
+const fromTag = p => '<small class="late">↪ Adiado ' + (p.same ? 'do bloco ' + esc(p.home) : 'de ' + esc(short(p.from))) + '</small>';
+function rowBody(r) {
   const desc = r.ent.length
     ? r.ent.map(e => '<small>' + chip(e.s, SRC[e.s] + (e.done ? ' ✓' : '')) + esc(e.name) + (e.sub ? ' · ' + esc(e.sub) : '') + '</small>').join('')
     : '<small>' + chip('rotina', 'Rotina') + esc(daysLabel(r.i.days)) + (r.i.note ? ' · ' + esc(r.i.note) : '') + '</small>';
+  return (r.ent.length && r.i.note ? '<small>' + esc(r.i.note) + '</small>' : '') + desc;
+}
+function rowHtml(r, kid, num, tag) {
+  const [title] = splitEmoji(r.i.name);
+  // imagem: a do item vinculado (foto do Ritual, ilustração do Cuidado, cômodo do Ninho); se não houver, o emoji do Todoist
+  const pic = '<span class="picbtn" data-editpic="' + esc(r.i.id) + '" title="Trocar imagem">' + itemPic(r.i, r.ent) + '</span>';
   const k = (r.kids || []).filter(x => !x.out || r.out).map((x, n) => rowHtml(x, true, num ? num + '.' + (n + 1) : '')).join('');
-  return line('item' + SEP + r.i.id, r.done, r.skip, pic, title, (r.ent.length && r.i.note ? '<small>' + esc(r.i.note) + '</small>' : '') + desc, kid ? 'kid' : '', '', num) + k;
+  return line('item' + SEP + r.i.id, r.done, r.skip, pic, title, (tag || '') + pushTag(day, !r.done && r.pushTo) + rowBody(r), kid ? 'kid' : '', '', num) + k;
+}
+// o que foi adiado para este bloco (de outro bloco do mesmo dia ou de outro dia)
+function pushedHtml(p, num) {
+  if (p.same) return p.r ? rowHtml(p.r, false, num, fromTag(p)) : extraHtml(p.e, num, fromTag(p));
+  const key = 'push' + SEP + p.from + SEP + p.mk;
+  if (p.r) return line(key, p.done, p.skip, itemPic(p.r.i, p.r.ent), splitEmoji(p.r.i.name)[0], (p.kid ? '' : fromTag(p)) + rowBody(p.r), p.kid ? 'kid' : '', '', num);
+  return line(key, p.done, p.skip, art(p.e), p.e.name, fromTag(p) + '<small>' + chip(p.e.s, SRC[p.e.s]) + esc(p.e.sub) + '</small>', 'extra', '', num);
 }
 const SEP = '\u001f'; // separador das chaves (ids do Cuidado têm “|”)
 const skipText = x => (isOut(x) ? '– ' : '✗ ') + esc(reasonLabel(x)) + (noteOf(x) ? ' · ' + esc(noteOf(x)) : '') + (isOut(x) ? ' · fora da conta' : '') + (x.et === 'added' ? ' · na lista do Etiqueta' : x.et === 'already' ? ' · já estava na lista do Etiqueta' : '');
@@ -392,8 +461,8 @@ function line(key, done, skip, pic, title, body, cls, tail, num) {
     '<span class="nm" data-ck="' + esc(key) + '"><b>' + (num ? '<span class="num">' + num + '</span>' : '') + esc(title) + '</b>' + body + (skip ? '<small class="why">' + skipText(skip) + '</small>' : '') + '</span>' + (tail || '') +
     '<button type="button" class="xb" data-xb="' + esc(key) + '" aria-label="Não fiz" aria-pressed="' + !!skip + '">✗</button></div>';
 }
-function extraHtml(e, num) {
-  return line('src' + SEP + e.s + SEP + e.id, e.done, e.skip, art(e), e.name, '<small>' + chip(e.s, SRC[e.s]) + (e.optional ? 'Opcional · ' : '') + esc(e.sub) + '</small>', 'extra', '', num);
+function extraHtml(e, num, tag) {
+  return line('src' + SEP + e.s + SEP + e.id, e.done, e.skip, art(e), e.name, (tag || '') + pushTag(day, !e.done && e.pushTo) + '<small>' + chip(e.s, SRC[e.s]) + (e.optional ? 'Opcional · ' : '') + esc(e.sub) + '</small>', 'extra', '', num);
 }
 function viewToday() {
   const blocks = plan(day), cur = currentBlockId(blocks);
@@ -410,20 +479,23 @@ function viewToday() {
   h += '<section class="card"><h3 id="morning-title">O que tem nesta manhã?</h3><div class="row chips" role="group" aria-labelledby="morning-title">' +
     choices.map(([id, label, active]) => '<button type="button" data-a="morning" data-id="' + id + '" aria-pressed="' + active + '"' + (active ? ' class="on"' : '') + '>' + label + '</button>').join('') +
     '</div>' + (hasGym(morning) ? '<div class="row chips" style="margin-top:8px"><button type="button" data-a="directwork" aria-pressed="' + directFor(day) + '"' + (directFor(day) ? ' class="on"' : '') + '>Sem Renan — ir direto ao trabalho</button></div>' : '') + '</section>';
-  if (!blocks.length) h += '<p class="empty">Nada planejado para este dia.</p>'; else h += '<small class="hint">Segure os seis pontinhos e arraste para mudar a ordem ou levar para outro bloco.</small>';
+  if (!blocks.length) h += '<p class="empty">Nada planejado para este dia.</p>'; else h += '<small class="hint">Segure os seis pontinhos e arraste para mudar a ordem ou levar para outro bloco. No ✗ você registra que não fez ou adia para a noite ou para amanhã.</small>';
   for (const x of blocks) {
     const list = x.list.filter(z => !z.hid), tail = x.tail.filter(z => !z.hid);
-    if (!list.length && !tail.length) continue;
+    const pvis = x.pushed.filter(p => !(p.same ? (p.r ? p.r.out && (p.r.kids || []).every(k => k.out) : p.e.out) : p.out));
+    if (!list.length && !tail.length && !pvis.length) continue;
     const isOpen = open[day + x.b.id] ?? (x.b.id === cur || (cur === null && x.done < x.total));
     h += '<details class="block' + (x.b.id === cur ? ' now' : '') + (x.total && x.done === x.total ? ' full' : x.total && x.done + x.skipped === x.total ? ' reg' : '') + '" data-block="' + esc(x.b.id) + '"' + (isOpen ? ' open' : '') + '><summary><span class="bt">' + esc(x.b.name) + (x.b.id === cur ? ' <em>agora</em>' : '') + '<small>' + esc(x.b.window) + '</small></span><span class="cnt">' + x.done + '/' + x.total + (x.skipped ? ' <s>✗' + x.skipped + '</s>' : '') + '</span></summary>' + bar2(x.done, x.skipped, x.total, 'thin') +
       '<div class="sortlist" data-block="' + esc(x.b.id) + '">' + list.map((z, n) => srow(z.k, z.r ? rowHtml(z.r, false, n + 1) : extraHtml(z.e, n + 1))).join('') +
-      (tail.length ? '<div class="sub">Também hoje, dos seus apps</div>' + tail.map((z, n) => srow(z.k, extraHtml(z.e, list.length + n + 1))).join('') : '') + '</div></details>';
+      (tail.length ? '<div class="sub">Também hoje, dos seus apps</div>' + tail.map((z, n) => srow(z.k, extraHtml(z.e, list.length + n + 1))).join('') : '') + '</div>' +
+      (pvis.length ? '<div class="sub">Adiado para cá</div>' + pvis.map((p, n) => '<div class="pushrow">' + pushedHtml(p, list.length + tail.length + n + 1) + '</div>').join('') : '') + '</details>';
   }
-  return h + outSection(blocks.flatMap(x => [...x.list, ...x.tail].flatMap(z => z.hid ? [z.r ? rowHtml(z.r) : extraHtml(z.e)] : z.r && !z.r.out ? (z.r.kids || []).filter(k => k.out).map(k => rowHtml(k)) : [])), out);
+  const outPushed = blocks.flatMap(x => x.pushed.flatMap(p => p.same ? (p.r ? (p.r.out && (p.r.kids || []).every(k => k.out) ? [rowHtml(p.r)] : (p.r.kids || []).filter(k => k.out).map(k => rowHtml(k))) : p.e.out ? [extraHtml(p.e)] : []) : p.out ? [pushedHtml(p)] : []));
+  return h + outSection([...blocks.flatMap(x => [...x.list, ...x.tail].flatMap(z => z.hid ? [z.r ? rowHtml(z.r) : extraHtml(z.e)] : z.r && !z.r.out ? (z.r.kids || []).filter(k => k.out).map(k => rowHtml(k)) : [])), ...outPushed], out);
 }
 function outSection(rows, n) {
   if (!rows.length) return '';
-  return '<details class="outbox" data-out' + (open[day + 'fora' + tab] ? ' open' : '') + '><summary><span class="bt">Fora da conta ' + (day === today() ? 'hoje' : 'neste dia') + '<small>Não entram no total, por causa do motivo</small></span><span class="cnt">' + n + '</span></summary>' + rows.join('') + '</details>';
+  return '<details class="outbox" data-out' + (open[day + 'fora' + tab] ? ' open' : '') + '><summary><span class="bt">Fora da conta ' + (day === today() ? 'hoje' : 'neste dia') + '<small>Não entram no total, por causa do motivo ou porque foram adiados</small></span><span class="cnt">' + n + '</span></summary>' + rows.join('') + '</details>';
 }
 function moveTo(key, to) {
   const vid = ver(day).id;
@@ -573,39 +645,74 @@ function render() {
 
 /* ---------- marcar ---------- */
 let busy = 0;
-async function writeSource(e, val) {
+async function writeSource(e, val, d = day) {
   const a = ADAPTER[e.s];
   e.done = val;
-  try { await a.set(day, e, val); }
+  try { await a.set(d, e, val); }
   catch (err) { alert('Não consegui marcar no ' + SRC[e.s] + ': ' + err.message); await loadSources(); }
 }
 async function toggleItem(id, val) {
   const d = day, it = ver(d).items.find(i => i.id === id); if (!it) return;
-  const ent = plan(d).flatMap(x => x.rows.flatMap(r => [r, ...(r.kids || [])])).find(r => r.i.id === id)?.ent || [];
+  const ent = findRow(id)?.ent || [];
   setMark(d, id, val ? true : undefined);
+  if (val) dropPush(d, id);
   busy++; status('Marcando nos apps…');
   for (const e of ent) if (e.done !== val) await writeSource(e, val);
   busy--; render(); if (!busy && !saving) status('Salvo');
 }
 const setMark = (d, key, v) => change(s => { s.checks[d] = s.checks[d] || {}; if (v === undefined) delete s.checks[d][key]; else s.checks[d][key] = v; if (!Object.keys(s.checks[d]).length) delete s.checks[d]; });
-const findRow = id => plan(day).flatMap(x => x.rows.flatMap(r => [r, ...(r.kids || [])])).find(r => r.i.id === id);
-const findExtra = (s, sid) => plan(day).flatMap(x => x.extras).find(x => x.s === s && String(x.id) === sid);
+const findRow = id => plan(day).flatMap(x => [...x.rows, ...x.pushed.filter(p => p.same && p.r).map(p => p.r)].flatMap(r => [r, ...(r.kids || [])])).find(r => r.i.id === id);
+const findExtra = (s, sid) => plan(day).flatMap(x => [...x.extras, ...x.pushed.filter(p => p.same && p.e).map(p => p.e)]).find(x => x.s === s && String(x.id) === sid);
+const findPushed = (o, mk) => plan(day).flatMap(x => x.pushed).find(p => !p.same && p.from === o && p.mk === mk);
 const findHouse = k => { const h = N.house(day); return [...h.today, ...h.late].find(x => x.k === k); };
-const markKey = (kind, a, b) => kind === 'item' ? a : kind === 'src' ? 'x:' + a + ':' + b : 'x:ninho:' + a;
+const markKey = (kind, a, b) => kind === 'item' ? a : kind === 'src' ? 'x:' + a + ':' + b : kind === 'push' ? 'p:' + a + ':' + b : 'x:ninho:' + a;
+// bloco onde a tarefa aparece hoje
+function blockOfKey(kind, a, b) {
+  for (const x of plan(day)) {
+    if (kind === 'item' && [...x.rows, ...x.pushed.filter(p => p.same && p.r).map(p => p.r)].some(r => r.i.id === a || (r.kids || []).some(k => k.i.id === a))) return x.b.id;
+    if (kind === 'src' && [...x.extras, ...x.pushed.filter(p => p.same && p.e).map(p => p.e)].some(e => e.s === a && String(e.id) === b)) return x.b.id;
+    if (kind === 'push' && x.pushed.some(p => !p.same && p.from === a && p.mk === b)) return x.b.id;
+  }
+  return '';
+}
+// feito no dia de origem: desfaz o adiamento para outro dia (o que foi só para a noite continua lá)
+function dropPush(o, mk) { const r = state.pushed?.[o]?.[mk]; if (r && r.to !== o) change(s => { if (s.pushed?.[o]) { delete s.pushed[o][mk]; if (!Object.keys(s.pushed[o]).length) delete s.pushed[o]; } }); }
+// adiar: guarda de onde veio (o, chave) e para onde vai (dia e bloco); tira o “não fiz” que houver
+function pushTask(o, mk, to, block, home) {
+  const old = state.pushed?.[o]?.[mk];
+  change(s => {
+    s.pushed = s.pushed || {}; s.pushed[o] = s.pushed[o] || {};
+    s.pushed[o][mk] = { to, block, home: old?.home || home, at: new Date().toISOString() };
+    const c = s.checks[o]?.[mk]; if (c && typeof c === 'object') { delete s.checks[o][mk]; if (!Object.keys(s.checks[o]).length) delete s.checks[o]; }
+    if (old && old.to !== o) { const pk = 'p:' + o + ':' + mk, c2 = s.checks[old.to]?.[pk]; if (c2 && typeof c2 === 'object') delete s.checks[old.to][pk]; }
+  });
+  const b = ver(to).blocks.find(x => x.id === block);
+  status('Adiado para ' + esc(whenLabel(o, to)) + (b ? ' · ' + esc(b.name) : ''));
+}
 async function tapDone(key) {
   const [kind, a, b] = key.split(SEP);
   if (kind === 'item') { const r = findRow(a); if (r) await toggleItem(a, !r.done); }
-  else if (kind === 'src') { const e = findExtra(a, b); if (!e) return; if (!e.done) setMark(day, markKey(kind, a, b), undefined); await toggleExtra(a, b, !e.done); }
+  else if (kind === 'src') { const e = findExtra(a, b); if (!e) return; if (!e.done) { setMark(day, markKey(kind, a, b), undefined); dropPush(day, markKey(kind, a, b)); } await toggleExtra(a, b, !e.done); }
+  else if (kind === 'push') {
+    // feito no dia novo; o app de origem (Ritual, Cuidado, Ninho) recebe a marcação no dia original
+    const p = findPushed(a, b); if (!p) return; const val = !p.done;
+    setMark(day, p.pkey, val ? true : undefined);
+    busy++; status('Marcando…');
+    for (const e of p.r ? p.r.ent : [p.e]) if (e.done !== val) await writeSource(e, val, a);
+    busy--; render(); if (!busy && !saving) status('Salvo');
+  }
   else if (kind === 'house') { const e = findHouse(a); if (!e) return; if (!e.done) setMark(day, markKey(kind, a), undefined); busy++; status('Marcando no Ninho…'); await writeSource(e, !e.done); busy--; render(); status('Salvo no Ninho'); }
 }
 async function saveSkip(key, rec) {
   const [kind, a, b] = key.split(SEP), d = day;
-  const e = kind === 'src' ? findExtra(a, b) : kind === 'house' ? findHouse(a) : null, r = kind === 'item' ? findRow(a) : null;
-  if (!e && !r) return;
+  const e = kind === 'src' ? findExtra(a, b) : kind === 'house' ? findHouse(a) : null, r = kind === 'item' ? findRow(a) : null, p = kind === 'push' ? findPushed(a, b) : null;
+  if (!e && !r && !p) return;
   setMark(d, markKey(kind, a, b), rec);
   if (!rec) return;
+  if (kind === 'item' || kind === 'src') dropPush(d, markKey(kind, a, b));
   busy++;
-  if (r) { for (const x of r.ent) if (x.done) await writeSource(x, false); } else if (e.done) await writeSource(e, false);
+  if (p) { for (const x of p.r ? p.r.ent : [p.e]) if (x.done) await writeSource(x, false, a); }
+  else if (r) { for (const x of r.ent) if (x.done) await writeSource(x, false); } else if (e.done) await writeSource(e, false);
   busy--; render();
 }
 let etiq = null;
@@ -615,10 +722,20 @@ async function skipDialog(key) {
   let name = '', guess = '';
   if (kind === 'item') { const r = findRow(a); if (!r) return; name = splitEmoji(r.i.name)[0]; guess = (r.ent.find(e => e.etq) || r.linksAll.find(e => e.etq))?.etq || ''; }
   else if (kind === 'src') { const e = findExtra(a, b); if (!e) return; name = e.name; guess = e.etq || ''; }
+  else if (kind === 'push') { const p = findPushed(a, b); if (!p) return; name = p.r ? splitEmoji(p.r.i.name)[0] : p.e.name; guess = (p.r ? p.r.ent.find(e => e.etq) || p.r.linksAll.find(e => e.etq) : p.e)?.etq || ''; }
   else { const e = findHouse(a); if (!e) return; name = e.name; }
+  // adiar: só no Hoje; a tarefa adiada de outro dia continua guardada pelo dia de origem
+  const po = kind === 'push' ? a : d, pk = kind === 'push' ? b : mk, prec = state.pushed?.[po]?.[pk];
+  const canPush = kind !== 'house' && (kind !== 'push' || !!prec) && !(kind === 'item' ? findRow(a)?.done : kind === 'src' ? findExtra(a, b)?.done : findPushed(a, b)?.done);
+  const here = canPush ? blockOfKey(kind, a, b) : '', night = canPush ? nightBlock(d) : '', home = prec?.home || here;
+  const pushBox = canPush || prec ? '<fieldset class="pushbox"><legend>Adiar</legend><div class="row">' +
+    (canPush && night && night !== here ? '<button type="button" data-push="night">🌙 Para a noite</button>' : '') +
+    (canPush ? '<button type="button" data-push="tomorrow">☀ Para amanhã</button>' : '') +
+    (prec ? '<button type="button" data-push="undo">Desfazer adiamento</button>' : '') + '</div>' +
+    (prec ? '<p class="muted">Adiado de ' + esc(short(po)) + ' para ' + esc(whenLabel(po, prec.to)) + '.</p>' : '<p class="muted">Sai da conta daqui e aparece no bloco da noite ou amanhã, no mesmo bloco.</p>') + '</fieldset>' : '';
   const c0 = state.checks[d]?.[mk], cur = c0 && typeof c0 === 'object' ? c0 : null, own0 = ownReason(cur), saved0 = own0 && findReason(state, own0), r0 = saved0 ? 'm:' + saved0 : cur?.r || '';
   const opt = (v, t, del) => '<label class="rs"><input type="radio" name="r" value="' + esc(v) + '"' + (r0 === v ? ' checked' : '') + ' required><span>' + esc(t) + (v !== 'outro' && state.reasonOut[v === 'm:' + t ? ownKey(t) : v] === true ? '<small>sai da conta</small>' : '') + '</span>' + (del ? '<button type="button" class="rsdel" data-rsdel="' + esc(t) + '" aria-label="Tirar “' + esc(t) + '” da lista">×</button>' : '') + '</label>';
-  dialog('Não fiz', '<p class="muted"><b>' + esc(name) + '</b> · ' + esc(longDate(d)) + '</p><fieldset class="reasons"><legend>Por quê?</legend>' +
+  dialog(pushBox ? 'Não fiz ou adiar' : 'Não fiz', '<p class="muted"><b>' + esc(name) + '</b> · ' + esc(longDate(d)) + '</p>' + pushBox + '<fieldset class="reasons"><legend>Por quê?</legend>' +
     Object.entries(REASONS).filter(([k]) => k !== 'outro').map(([k, t]) => opt(k, t)).join('') + state.reasons.map(t => opt('m:' + t, t, true)).join('') + opt('outro', REASONS.outro) + '</fieldset>' +
     '<div id="ownbox" hidden><label>Qual motivo?<input name="own" maxlength="' + Math.max(REASON_MAX, own0.length) + '" autocomplete="off" value="' + esc(saved0 ? '' : own0) + '" placeholder="ex.: visita em casa"></label><p class="muted">Fica salvo na lista para as próximas vezes.</p><fieldset class="kinds"><legend>Com esse motivo, a tarefa…</legend><label class="rs"><input type="radio" name="kind" value="in"><span>Conta como não feita</span></label><label class="rs"><input type="radio" name="kind" value="out"><span>Sai da conta do dia</span></label></fieldset></div>' +
     '<div id="etqbox" hidden><label>Produto no Etiqueta<select name="et" id="etsel"><option value="">Carregando…</option></select></label><label class="inline"><input type="checkbox" name="addlist" checked> Pôr na lista de compras do Etiqueta</label></div>' +
@@ -652,6 +769,13 @@ async function skipDialog(key) {
       });
     });
   if (cur) $('unskip').onclick = () => { saveSkip(key, undefined); modal.close(); };
+  modal.querySelectorAll('[data-push]').forEach(btn => btn.onclick = () => {
+    const w = btn.dataset.push;
+    if (w === 'undo') { change(s => { if (s.pushed?.[po]) { delete s.pushed[po][pk]; if (!Object.keys(s.pushed[po]).length) delete s.pushed[po]; } }); status('Adiamento desfeito'); }
+    else if (w === 'night') pushTask(po, pk, d, night, home);
+    else { const to = addDays(d, 1), bs = ver(to).blocks; pushTask(po, pk, to, bs.some(x => x.id === home) ? home : nightBlock(to), home); }
+    modal.close();
+  });
   const box = $('etqbox'); let filled = false;
   async function fill() {
     if (filled) return; filled = true;
