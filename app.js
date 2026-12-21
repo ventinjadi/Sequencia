@@ -600,7 +600,10 @@ function daySummary(d) {
   const bl = plan(d), t = bl.reduce((n, x) => n + x.total, 0), dn = bl.reduce((n, x) => n + x.done, 0), sk = bl.reduce((n, x) => n + x.skipped, 0);
   let house = null;
   if (src.ninho.ok) { const mine = N.house(d).today.filter(e => e.owner === 'J' && !houseOut(e, d)); house = { total: mine.length, done: mine.filter(e => e.done).length, skip: mine.filter(e => !e.done && state.checks[d]?.['x:ninho:' + e.k]).length }; }
-  return { today: { total: t, done: dn, skip: sk }, house, sources: { ritual: src.ritual.ok, cuidado: src.cuidado.ok, ninho: src.ninho.ok } };
+  // por período, para o Meu Álbum: manhã = Acordar + Ir pro trabalho; tarde = Chegar no trabalho + Almoço + Sair do trabalho; noite = Chegar em casa + Noitinha
+  const per = ids => { const xs = bl.filter(x => ids.includes(x.b.id)); return { total: xs.reduce((n, x) => n + x.total, 0), done: xs.reduce((n, x) => n + x.done, 0), skip: xs.reduce((n, x) => n + x.skipped, 0) }; };
+  const periods = { manha: per(['acordar', 'trabalho']), tarde: per(['chegada', 'almoco', 'saida']), noite: per(['casa', 'noite']) };
+  return { today: { total: t, done: dn, skip: sk }, periods, house, sources: { ritual: src.ritual.ok, cuidado: src.cuidado.ok, ninho: src.ninho.ok } };
 }
 // quando muda o que sai da conta, os resumos dos dias passados com registro também são refeitos (uma vez)
 const outSig = () => Object.keys(state.reasonOut).filter(k => state.reasonOut[k] === true).sort().join('|');
