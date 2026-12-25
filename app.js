@@ -55,7 +55,7 @@ const WAKE_WINDOWS = new Map([
   ['neither', '6h00 - 6h10'],
 ]);
 const morningFor = d => {
-  const type = state.morningByDay?.[d];
+  const type = state.morningByDay?.[d] || ver(d).defaultMorning?.[wd(d)]; // sem escolha no dia, vale o padrão da versão
   return MORNING_TYPES.has(type) ? type : '';
 };
 function nextMorning(current, choice) {
@@ -102,7 +102,7 @@ function normalize(d) {
   if (!Array.isArray(d.versions)) { d.versions = [{ id: 'v1', from: FIRST_DAY, name: '', blocks: d.blocks, items: d.items, pos: d.pos || {} }]; delete d.blocks; delete d.items; delete d.pos; d.v = 2; }
   d.versions.sort((a, b) => a.from.localeCompare(b.from));
   d.morningByDay = Object.fromEntries(Object.entries(d.morningByDay || {}).filter(([day, type]) => DATE.test(day) && MORNING_TYPES.has(type)));
-  d.directWorkByDay = Object.fromEntries(Object.entries(d.directWorkByDay || {}).filter(([day, active]) => DATE.test(day) && active === true && hasGym(d.morningByDay[day])));
+  d.directWorkByDay = Object.fromEntries(Object.entries(d.directWorkByDay || {}).filter(([day, active]) => DATE.test(day) && active === true && (!d.morningByDay[day] || hasGym(d.morningByDay[day]))));
   // motivos próprios de “não fiz”; na primeira vez, aproveita os que já tinham sido escritos em “Outro motivo”
   if (!Array.isArray(d.reasons)) {
     d.reasons = [];
@@ -290,6 +290,8 @@ function catalogEntry(l) {
   if (!catCache) { catCache = new Map(); for (const x of [...(src.ritual.ok ? R.catalog() : []), ...(src.cuidado.ok ? C.catalog() : []), ...(src.ninho.ok ? N.catalog() : [])]) catCache.set(linkKey(x), x); }
   return catCache.get(linkKey(l));
 }
+// nome e horário do bloco num dia da semana (sábado e domingo podem ter os seus)
+const blockOn = (b, w) => { const x = b.byDay?.[w]; return x ? { ...b, name: x.name || b.name, window: x.window || b.window } : b; };
 const blocksSorted = (v = ed()) => [...v.blocks].sort((a, b) => a.order - b.order);
 const linkKey = l => l.s + ':' + l.id;
 // bloco da noite: o que tem “noite” no nome; se não houver, o último que começa depois das 17h; senão, o último
@@ -343,7 +345,7 @@ function plan(d, raw = false) {
   const linked = new Set(V.items.flatMap(i => i.links.map(linkKey)));
   const checks = state.checks[d] || {};
   const blocks = blocksSorted(V).map(b => ({
-    b: b.id === 'acordar' && WAKE_WINDOWS.has(morning) ? { ...b, window: WAKE_WINDOWS.get(morning) } : b,
+    b: b.id === 'acordar' && !V.wakeFixed && WAKE_WINDOWS.has(morning) ? { ...b, window: WAKE_WINDOWS.get(morning) } : blockOn(b, w),
     rows: [],
     extras: [],
   }));
@@ -534,7 +536,7 @@ function viewRoutine() {
   for (const b of blocksSorted(E)) {
     const items = E.items.filter(i => i.block === b.id).sort((a, c) => a.order - c.order);
     const tops = items.filter(i => !i.parent);
-    h += '<section class="card"><div class="row"><h3 class="grow">' + esc(b.name) + '<small>' + esc(b.window) + ' · ' + items.length + ' itens</small></h3><button data-a="editblock" data-id="' + esc(b.id) + '">Editar</button><button data-a="newitem" data-id="' + esc(b.id) + '">+ Item</button></div>' +
+    h += '<section class="card"><div class="row"><h3 class="grow">' + esc(b.name) + '<small>' + esc(b.window) + (b.byDay?.[6]?.window ? ' · sáb ' + esc(b.byDay[6].window) : '') + (b.byDay?.[0]?.window ? ' · dom ' + esc(b.byDay[0].window) : '') + ' · ' + items.length + ' itens</small></h3><button data-a="editblock" data-id="' + esc(b.id) + '">Editar</button><button data-a="newitem" data-id="' + esc(b.id) + '">+ Item</button></div>' +
       (tops.map(i => [i, ...items.filter(k => k.parent === i.id)]).flat().map(i => '<button class="line' + (i.parent ? ' kid' : '') + '" data-a="edititem" data-id="' + esc(i.id) + '">' + itemPic(i) + '<span>' + esc(splitEmoji(i.name)[0]) + '<small>' + esc(daysLabel(i.days)) + (i.mornings?.length ? ' · ' + esc(i.mornings.map(type => MORNING_TYPES.get(type)).join(' / ')) : '') + (i.links.length ? ' · ' + i.links.map(l => SRC[l.s]).join(', ') : '') + '</small></span><span>›</span></button>').join('') || '<p class="muted">Bloco vazio. Itens do Ritual, Cuidado e Ninho podem aparecer aqui conforme o dia.</p>') + '</section>';
   }
   h += '<section class="card"><h3>Atualizar a partir do Todoist</h3><p class="muted">No Todoist, abra o subprojeto (ex.: “Acordar 🌞”) → ⋯ → Exportar como CSV. Depois escolha o bloco e o arquivo aqui. A ordem e os dias são substituídos; vínculos de itens com o mesmo nome são mantidos.</p><label>Bloco<select id="csvblock">' + blocksSorted().map(b => '<option value="' + esc(b.id) + '">' + esc(b.name) + '</option>').join('') + '<option value="__new">Novo bloco (nome do arquivo)</option></select></label><input type="file" id="csvfile" accept=".csv,text/csv"><small id="csvmsg"></small></section>';
@@ -602,7 +604,7 @@ function daySummary(d) {
   if (src.ninho.ok) { const mine = N.house(d).today.filter(e => e.owner === 'J' && !houseOut(e, d)); house = { total: mine.length, done: mine.filter(e => e.done).length, skip: mine.filter(e => !e.done && state.checks[d]?.['x:ninho:' + e.k]).length }; }
   // por período, para o Meu Álbum: manhã = Acordar + Ir pro trabalho; tarde = Chegar no trabalho + Almoço + Sair do trabalho; noite = Chegar em casa + Noitinha
   const per = ids => { const xs = bl.filter(x => ids.includes(x.b.id)); return { total: xs.reduce((n, x) => n + x.total, 0), done: xs.reduce((n, x) => n + x.done, 0), skip: xs.reduce((n, x) => n + x.skipped, 0) }; };
-  const periods = { manha: per(['acordar', 'trabalho']), tarde: per(['chegada', 'almoco', 'saida']), noite: per(['casa', 'noite']) };
+  const periods = { manha: per(['acordar', 'treino', 'trabalho']), tarde: per(['chegada', 'almoco', 'saida']), noite: per(['casa', 'noite']) };
   return { today: { total: t, done: dn, skip: sk }, periods, house, sources: { ritual: src.ritual.ok, cuidado: src.cuidado.ok, ninho: src.ninho.ok } };
 }
 // quando muda o que sai da conta, os resumos dos dias passados com registro também são refeitos (uma vez)
@@ -883,7 +885,7 @@ function versionDialog(v) {
       if (isNew) {
         const from = String(f.get('from')); if (!DATE.test(from)) throw new Error('Escolha a data.');
         if (vs.some(x => x.from === from)) throw new Error('Já existe uma rotina começando nesse dia. Edite essa.');
-        const base = ver(from), id = uid(), copy = clone({ blocks: base.blocks, items: base.items, pos: base.pos });
+        const base = ver(from), id = uid(), copy = clone(base); delete copy.id; delete copy.from; delete copy.name;
         change(s => { s.versions.push({ id, from, name, ...clone(copy) }); s.versions.sort((a, b) => a.from.localeCompare(b.from)); });
         editVid = id; render();
       } else {
@@ -899,8 +901,9 @@ function blockDialog(b) {
   const V = ed(), vid = V.id;
   const isNew = !b; b = b || { id: uid(), name: '', window: '', order: Math.max(-1, ...V.blocks.map(x => x.order)) + 1 };
   dialog(isNew ? 'Novo bloco' : 'Editar bloco',
-    '<label>Nome<input name="name" required maxlength="80" value="' + esc(b.name) + '"></label><label>Horário<input name="window" maxlength="60" placeholder="ex.: 6h40 - 7h20" value="' + esc(b.window) + '"></label><label>Ordem no dia<input name="order" type="number" step="0.5" value="' + b.order + '"></label>',
-    f => { const name = String(f.get('name')).trim(); if (!name) throw new Error('Dê um nome ao bloco.'); const upd = { name, window: String(f.get('window')).trim(), order: Number(f.get('order')) || 0 }, id = b.id; change(s => { const v = vOf(s, vid); if (!v) return; const x = v.blocks.find(k => k.id === id); if (x) Object.assign(x, upd); else v.blocks.push({ id, ...upd }); }); },
+    '<label>Nome<input name="name" required maxlength="80" value="' + esc(b.name) + '"></label><label>Horário<input name="window" maxlength="60" placeholder="ex.: 6h40 - 7h20" value="' + esc(b.window) + '"></label><label>Ordem no dia<input name="order" type="number" step="0.5" value="' + b.order + '"></label>' +
+    [[6, 'Sábado'], [0, 'Domingo']].map(([w, t]) => '<fieldset><legend>' + t + ' (opcional)</legend><label>Nome<input name="n' + w + '" maxlength="80" placeholder="igual à semana" value="' + esc(b.byDay?.[w]?.name || '') + '"></label><label>Horário<input name="w' + w + '" maxlength="60" placeholder="igual à semana" value="' + esc(b.byDay?.[w]?.window || '') + '"></label></fieldset>').join(''),
+    f => { const name = String(f.get('name')).trim(); if (!name) throw new Error('Dê um nome ao bloco.'); const upd = { name, window: String(f.get('window')).trim(), order: Number(f.get('order')) || 0, byDay: {} }, id = b.id; for (const w of [6, 0]) { const n = String(f.get('n' + w)).trim(), h = String(f.get('w' + w)).trim(); if (n || h) upd.byDay[w] = { name: n, window: h }; } change(s => { const v = vOf(s, vid); if (!v) return; const x = v.blocks.find(k => k.id === id); if (x) Object.assign(x, upd); else v.blocks.push({ id, ...upd }); }); },
     isNew ? null : () => { if (V.items.some(i => i.block === b.id)) { alert('Mova ou exclua os itens do bloco antes.'); return; } const id = b.id; change(s => { const v = vOf(s, vid); if (v) v.blocks = v.blocks.filter(k => k.id !== id); }); });
 }
 
@@ -975,7 +978,7 @@ document.addEventListener('click', e => {
     const active = !directFor(selectedDay);
     change(st => {
       st.directWorkByDay = st.directWorkByDay || {};
-      if (active && hasGym(st.morningByDay?.[selectedDay])) st.directWorkByDay[selectedDay] = true;
+      if (active) st.directWorkByDay[selectedDay] = true;
       else delete st.directWorkByDay[selectedDay];
     });
     document.querySelector('[data-a="directwork"]')?.focus({ preventScroll: true });
